@@ -12,14 +12,16 @@
     maxInput = 0,
     maxOutput = 0;
   proto.attach = async function (video) {
-    await original.call(this, video);
+    const attached = await original.call(this, video);
     sync = this;
-    const { context, delay, source } = this.graph;
+    if (!this.graph) return attached;
+    const { context, dry, buffered, source } = this.graph;
     const input = context.createAnalyser(),
       output = context.createAnalyser();
     input.fftSize = output.fftSize = 2048;
     source.connect(input);
-    delay.connect(output);
+    dry.connect(output);
+    buffered.connect(output);
     const data = new Float32Array(2048);
     let lastIn = -100,
       lastOut = -100;
@@ -49,6 +51,7 @@
         });
       }
     }, 4);
+    return attached;
   };
   const p = document.querySelector("#local-nvidia-vsr");
   let prev = -1;

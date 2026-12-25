@@ -12,6 +12,17 @@ For Arch-packaged Helium, `./vsr install-helium` adds the extension and the veri
 
 For manual setup, run `./vsr install-browser-helper` once, then load `extension/` through Developer mode at `chrome://extensions`. Keep that directory in place. To use command-line loading on Helium, append its absolute path to the existing `--load-extension` comma-separated list in the distro's flags configuration, preserving other extensions. A browser restart is required for new process flags; extension reload plus a page refresh is required after source updates.
 
+## Vivaldi
+
+`./vsr install-vivaldi` operates on the Vivaldi profile you already use at `~/.config/vivaldi`; it does not create a second profile. It registers the native-messaging helper in that profile and adds the necessary GPU feature flags to `~/.config/vivaldi-stable.conf`, preserving unrelated options and feature lists.
+
+Enable developer mode in your manage extensions page, Load the `extension/`.
+
+Fully quit Vivaldi and reopen it from its normal launcher after installation. Check `vivaldi://gpu` after reopening: video decode should be hardware accelerated. Reload the Extension plus a page refresh may still be necessary.
+
+Vivaldi can already route a video through its own audio graph, which makes `createMediaElementSource` reject a second connection. The extension leaves that audio untouched and reports `audio delay unavailable`. A separate AudioContext estimates device latency. If more buffering is needed, the extension can add up to 50 ms of picture delay to absorb short stalls, at the cost of some lip sync.
+
+
 The verified GPU decoding arguments are:
 
 ```text

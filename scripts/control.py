@@ -25,13 +25,37 @@ def health():
         return json.load(r)
 
 
+def _owned_engine(pid):
+    try:
+        env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        args = (Path(f"/proc/{pid}/cmdline").read_bytes()).split(b"\0")
+        return f"VSR_ROOT={ROOT}".encode() in env and any(
+            b"vsr_service.app:app" in a for a in args
+        )
+    except (OSError, ValueError):
+        return False
+
+
 def own_pid(file=PIDFILE):
     try:
         pid = int(file.read_text())
-        env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-        return pid if f"VSR_ROOT={ROOT}".encode() in env else None
+        if _owned_engine(pid):
+            return pid
     except (OSError, ValueError):
-        return None
+        pass
+    # A recorded pid file can be missing after a manual or external start.
+    # Find this clone's engine by its environment and module, never by port.
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdecimal():
+            continue
+        try:
+            if proc.stat().st_uid != os.getuid():
+                continue
+        except OSError:
+            continue
+        if _owned_engine(int(proc.name)):
+            return int(proc.name)
+    return None
 
 
 def browser_pid():
@@ -293,6 +317,8 @@ def main():
             "helium",
             "install-helium",
             "remove-helium",
+            "install-vivaldi",
+            "remove-vivaldi",
             "configure",
             "close-browser",
         ],
@@ -343,6 +369,16 @@ def main():
             install()
         else:
             remove()
+    elif args.command in {"install-vivaldi", "remove-vivaldi"}:
+        subprocess.run(
+            [
+                str(PYTHON),
+                "-m",
+                "scripts.install_vivaldi",
+                *(["--remove"] if args.command == "remove-vivaldi" else []),
+            ],
+            check=True,
+        )
     elif args.command == "close-browser":
         close_browser()
 

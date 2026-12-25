@@ -114,6 +114,10 @@
     port = null,
     bridge = null,
     callback = null;
+  let preferredVideo = null,
+    preferredContainer = null,
+    reattachTimer = null,
+    reattachWanted = false;
   let generation = 0,
     seekEpoch = 0,
     latestMediaTime = -1,
@@ -157,10 +161,16 @@
   function presentPicture(rafTime) {
     if (!active || renderer === "worker") return;
     presentationCallback = requestAnimationFrame(presentPicture);
-    if (video.paused || video.seeking || document.hidden) return;
+    if (
+      !audioSync.bufferReady() ||
+      video.paused ||
+      video.seeking ||
+      document.hidden
+    )
+      return;
     const sourceTime = presentationClock.mediaTime(rafTime);
     if (sourceTime === null) return;
-    const mediaTime = audioSync.audibleTime(video, sourceTime);
+    const mediaTime = audioSync.presentationTime(video, sourceTime);
     let selected;
     while (
       pendingPictures.length &&
@@ -198,7 +208,7 @@
       msg.timings.raf_lateness_ms = now - rafTime;
     } catch (error) {
       msg.bitmap.close();
-      stop(`Cannot present enhanced frame: ${error.message}`);
+      fail(`Cannot present enhanced frame: ${error.message}`);
       return;
     }
     overlay.style.display = comparison ? "none" : "block";
@@ -214,7 +224,7 @@
       completedAt.shift();
     msg.timings.presentation_wait_ms = +(wall() - msg.readyWall).toFixed(3);
     msg.timings.presentation_age_ms = +(wall() - msg.captureStart).toFixed(3);
-    msg.timings.estimated_av_error_ms = +(
+    msg.timings.playout_error_ms = +(
       ((mediaTime - msg.mediaTime) * 1000) /
       video.playbackRate
     ).toFixed(3);
@@ -262,7 +272,7 @@
         },
         error: (error) => {
           if (g === generation)
-            stop(`Hardware video decoding failed: ${error.message}`);
+            fail(`Hardware video decoding failed: ${error.message}`);
         },
       });
       videoDecoder.configure({
@@ -315,20 +325,73 @@
     lastPresentedTime = -1;
     overlay.style.display = "none";
     clearPictures();
-    audioSync.bypass();
     syncWarmup = 0;
   };
   const pictureInPicture = () =>
     stop("Picture-in-picture shows the original video; VSR stopped.");
 
   function findVideo() {
-    return [...document.querySelectorAll("video")]
-      .filter((v) => v.videoWidth && v.getBoundingClientRect().width > 100)
-      .sort(
-        (a, b) =>
-          b.getBoundingClientRect().width * b.getBoundingClientRect().height -
-          a.getBoundingClientRect().width * a.getBoundingClientRect().height,
-      )[0];
+    const visible = [...document.querySelectorAll("video")].filter(
+      (v) => v.videoWidth && v.getBoundingClientRect().width > 100,
+    );
+    if (preferredVideo && visible.includes(preferredVideo)) return preferredVideo;
+    if (preferredContainer?.isConnected) {
+      const replacement = preferredContainer.querySelector("video");
+      if (replacement && visible.includes(replacement)) return replacement;
+    }
+    const playing = visible.filter((v) => !v.paused),
+      candidates = playing.length ? playing : visible;
+    return candidates.sort(
+      (a, b) =>
+        b.getBoundingClientRect().width * b.getBoundingClientRect().height -
+        a.getBoundingClientRect().width * a.getBoundingClientRect().height,
+    )[0];
+  }
+  function selectVideo(event) {
+    if (event.composedPath().includes(host)) return;
+    const direct = event.target.closest?.("video"),
+      player = event.target.closest?.("video-js"),
+      selected =
+        direct ||
+        player?.querySelector("video") ||
+        [...document.querySelectorAll("video")].find((v) => {
+          const r = v.getBoundingClientRect();
+          return (
+            v.videoWidth &&
+            r.width > 100 &&
+            event.clientX >= r.left &&
+            event.clientX <= r.right &&
+            event.clientY >= r.top &&
+            event.clientY <= r.bottom
+          );
+        });
+    if (!selected || (selected === video && preferredVideo === selected)) return;
+    preferredVideo = selected;
+    preferredContainer = selected.closest("video-js") || selected.parentElement;
+    if (active || starting) reattach();
+  }
+  function reattach() {
+    if (reattachWanted) return;
+    reattachWanted = true;
+    stop("Video changed. Waiting for the next video…");
+    reattachWanted = true;
+    let attempts = 0;
+    const attempt = () => {
+      if (!reattachWanted) return;
+      reattachTimer = null;
+      if (findVideo()) {
+        reattachWanted = false;
+        start().catch((error) => fail(error.message));
+        return;
+      }
+      if (++attempts >= 40) {
+        reattachWanted = false;
+        fail("No playable video found after the video change.");
+        return;
+      }
+      reattachTimer = setTimeout(attempt, 250);
+    };
+    reattachTimer = setTimeout(attempt, 100);
   }
   function position() {
     if (!video || !active) return;
@@ -366,6 +429,9 @@
     if (host.parentElement !== destination) destination.append(host);
   }
   function stop(message) {
+    reattachWanted = false;
+    clearTimeout(reattachTimer);
+    reattachTimer = null;
     presentationClock.reset();
     audioSync.bypass();
     clearPictures();
@@ -382,6 +448,7 @@
     video?.removeEventListener("playing", invalidate);
     video?.removeEventListener("enterpictureinpicture", pictureInPicture);
     video?.removeEventListener("resize", sourceResize);
+    video?.removeEventListener("loadstart", sourceChange);
     if (callback !== null && video?.cancelVideoFrameCallback)
       video.cancelVideoFrameCallback(callback);
     callback = null;
@@ -432,15 +499,23 @@
       epoch: seekEpoch,
       phaseWall: performance.timeOrigin + presentationClock.phase,
       rate: video.playbackRate,
-      latencyMs: audioSync.outputLatency() * 1000 + audio.delay_ms,
+      latencyMs: audioSync.presentationLatency() * 1000,
+      audioPathMs: audio.filtered_output_path_ms + audio.delay_ms,
       reportedLatencyMs: audio.base_latency_ms + audio.output_latency_ms,
       visible:
-        !comparison && !video.paused && !video.seeking && !document.hidden,
+        audioSync.bufferReady() &&
+        !comparison &&
+        !video.paused &&
+        !video.seeking &&
+        !document.hidden,
     });
+  }
+  function sourceChange() {
+    if (active || starting) reattach();
   }
   function sourceResize() {
     if (!video?.videoWidth || !video?.videoHeight) return;
-    if (active || starting) start();
+    if (active || starting) reattach();
     else updateSizing();
   }
   async function captureFrame() {
@@ -543,7 +618,7 @@
         [frame],
       );
     } catch (error) {
-      stop(
+      fail(
         error.name === "SecurityError"
           ? "This video's cross-origin/protected frames cannot be captured."
           : error.message,
@@ -559,9 +634,14 @@
     ui("status").removeAttribute("role");
     video = findVideo();
     if (!video) {
-      status("No playable video found. Start a video first.");
+      fail(
+        "No playable video found in this tab. Start a video, then try again.",
+      );
       return;
     }
+    preferredVideo = video;
+    preferredContainer = video.closest("video-js") || video.parentElement;
+    host.dataset.videoId = video.id || "";
     setupRenderer();
     sizing = updateSizing();
     sizing.sourceWidth = video.videoWidth;
@@ -571,6 +651,7 @@
       ui("scale").value === "auto" ? ui("target").value : "manual";
     saveSettings();
     video.addEventListener("resize", sourceResize);
+    video.addEventListener("loadstart", sourceChange);
     if (sizing.bypass) {
       active = true;
       host.dataset.active = "true";
@@ -586,7 +667,7 @@
       return;
     }
     if (video.mediaKeys) {
-      status("Protected video is not supported.");
+      fail("Protected video is not supported.");
       return;
     }
     if (
@@ -594,7 +675,7 @@
       !video.requestVideoFrameCallback ||
       !outputCtx
     ) {
-      status("This browser lacks the required video-frame APIs.");
+      fail("This browser lacks the required video-frame APIs.");
       return;
     }
     const g = generation;
@@ -609,11 +690,12 @@
           `VSR startup timed out during ${host.dataset.stage}. Play the video, then retry.`,
         );
     }, 35000);
+    let audioSynced = false;
     try {
-      await audioSync.attach(video);
+      audioSynced = (await audioSync.attach(video)) !== false;
     } catch (error) {
-      if (g === generation) fail(`Cannot synchronize audio: ${error.message}`);
-      return;
+      audioSynced = false;
+      audioSync.error ||= error.message;
     }
     if (g !== generation) return;
     active = true;
@@ -657,7 +739,7 @@
       const channel = new MessageChannel();
       port = channel.port1;
       port.onmessageerror = () =>
-        stop("Browser blocked a transferred image from the extension worker");
+        fail("Browser blocked a transferred image from the extension worker");
       port.onmessage = async (event) => {
         let msg = event.data;
         if (msg.type === "encoded-result") {
@@ -712,7 +794,7 @@
               return;
             }
             if (g === generation)
-              stop(`Cannot decode enhanced image: ${error.message}`);
+              fail(`Cannot decode enhanced image: ${error.message}`);
             return;
           }
         }
@@ -773,7 +855,7 @@
           if (now - lastUi > 250) {
             lastUi = now;
             status(
-              `${msg.stats.quality} · ${msg.stats.input_width}×${msg.stats.input_height} → ${msg.stats.width}×${msg.stats.height} · ${Math.round(fps)} enhanced fps · ${Math.round(avg)} ms processing · GPU AV1 · audio sync · AI ${msg.stats.inference_ms.toFixed(1)} ms`,
+              `${msg.stats.quality} · ${msg.stats.input_width}×${msg.stats.input_height} → ${msg.stats.width}×${msg.stats.height} · ${Math.round(fps)} enhanced fps · ${Math.round(avg)} ms processing · GPU AV1 · ${audioSynced ? "audio sync" : "audio delay unavailable"} · AI ${msg.stats.inference_ms.toFixed(1)} ms`,
             );
           }
           return;
@@ -796,7 +878,7 @@
             const age =
               ((video.currentTime - msg.mediaTime) * 1000) / video.playbackRate;
             // Cold model/codec initialization is not steady-state latency.
-            // Present fresh frames first, then let the controller adapt.
+            // Start the buffer using steady-state decode timing.
             if (++syncWarmup > 12) audioSync.update(age);
             host.dataset.audio = JSON.stringify(audioSync.stats());
             msg.readyWall = wall();
@@ -809,16 +891,17 @@
               upload_ms: msg.stats.upload_ms,
               output_encode_ms: msg.stats.output_encode_ms,
             });
-            pendingPictures.push(msg);
+            if (audioSync.bufferReady()) pendingPictures.push(msg);
+            else msg.bitmap.close();
             pendingPictures.sort((a, b) => a.mediaTime - b.mediaTime);
-            // Bounded independently of the four processing slots.
+            // Bounded independently of the adaptive processing window.
             const bytes = pendingPictures.reduce(
               (n, p) =>
                 n + pictureWidth(p.bitmap) * pictureHeight(p.bitmap) * 4,
               0,
             );
             if (pendingPictures.length > 32 || bytes > 1024 * 1024 * 1024) {
-              stop("Audio output buffering exceeds the picture memory budget.");
+              fail("Audio output buffering exceeds the picture memory budget.");
               return;
             }
           } else msg.bitmap.close();
@@ -836,14 +919,14 @@
           if (now - lastUi > 250) {
             lastUi = now;
             status(
-              `${msg.stats.quality} · ${msg.stats.input_width}×${msg.stats.input_height} → ${msg.stats.width}×${msg.stats.height} · ${Math.round(fps)} enhanced fps · ${Math.round(avg)} ms processing · ${msg.stats.input_format === "NV12 CUDA" ? "NV12" : "JPEG in"} → ${msg.stats.format === "av1" ? "GPU AV1" : "JPEG"} · audio sync · AI ${msg.stats.inference_ms.toFixed(1)} ms`,
+              `${msg.stats.quality} · ${msg.stats.input_width}×${msg.stats.input_height} → ${msg.stats.width}×${msg.stats.height} · ${Math.round(fps)} enhanced fps · ${Math.round(avg)} ms processing · ${msg.stats.input_format === "NV12 CUDA" ? "NV12" : "JPEG in"} → ${msg.stats.format === "av1" ? "GPU AV1" : "JPEG"} · ${audioSynced ? "audio sync" : "audio delay unavailable"} · AI ${msg.stats.inference_ms.toFixed(1)} ms`,
             );
           }
           inflight = Math.max(0, inflight - 1);
           captureFrame();
         } else if (msg.type === "error") fail(msg.message);
         else if (msg.type === "closed")
-          stop("Engine disconnected. Original video restored.");
+          fail("Engine disconnected. Original video restored.");
       };
       port.start();
       bridge =
@@ -891,7 +974,9 @@
     }
   }
   ui("toggle").onclick = () =>
-    active || starting ? stop("Original video. NVIDIA VSR is off.") : start();
+    active || starting
+      ? stop("Original video. NVIDIA VSR is off.")
+      : start().catch((error) => fail(error.message));
   for (const id of ["quality", "scale", "target"])
     ui(id).onchange = () => {
       saveSettings();
@@ -920,12 +1005,13 @@
       overlay.style.display = "block";
     sendRenderClock();
   };
+  document.addEventListener("pointerdown", selectVideo, true);
   document.addEventListener("fullscreenchange", position);
   document.addEventListener("visibilitychange", () => {
     if (active) invalidate();
   });
   document.addEventListener("yt-navigate-start", () => {
-    if (active) stop("Video changed. Enable VSR for the new video.");
+    if (active || starting) reattach();
   });
   window.addEventListener("resize", position);
   setInterval(() => {
@@ -934,7 +1020,7 @@
       return;
     }
     if (!video?.isConnected) {
-      stop("Video changed. Reattach VSR.");
+      reattach();
       return;
     }
     if (
@@ -945,7 +1031,7 @@
     )
       overlay.style.display = "none";
     if (inflight && performance.now() - Math.max(sentAt, lastResult) > 30000)
-      stop("Processing timed out. Original video restored.");
+      fail("Processing timed out. Original video restored.");
     position();
   }, 200);
   function dashboardState() {
@@ -994,7 +1080,8 @@
   chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     if (msg.type === "vsr-toggle") {
       host.style.display = "block";
-      active || starting ? stop("Original video. VSR off.") : start();
+      if (active || starting) stop("Original video. VSR off.");
+      else start().catch((error) => fail(error.message));
     } else if (msg.type === "vsr-control") {
       const run = async () => {
         if (msg.action === "start" && !active && !starting) await start();
