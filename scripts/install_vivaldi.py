@@ -94,6 +94,18 @@ def main():
             + str(profile)
             + "; open Vivaldi once or set XDG_CONFIG_HOME."
         )
+    if record.exists():
+        saved = json.loads(record.read_text())
+        if flags.exists() and flags.read_text() == saved["after"]:
+            # Keep the first recovery record; a repeat install must not
+            # overwrite the original `before` with the already-modified flags.
+            install(profile)
+            print("Vivaldi integration already configured; flags unchanged.")
+            return
+        raise SystemExit(
+            "Vivaldi flags changed since installation. Preserve your changes; "
+            "remove the previous integration first or use manual setup."
+        )
     existed = flags.exists()
     before = flags.read_text() if existed else ""
     after = updated_flags(before)
