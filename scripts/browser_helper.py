@@ -61,6 +61,26 @@ def install(profile=None):
     print("Browser helper registered. Enable VSR to start the engine on demand.")
 
 
+def uninstall(profile):
+    """Remove only the link registered for one browser profile."""
+    folder = ROOT / ".state/native-host"
+    record = folder / "links.json"
+    manifest = folder / f"{HOST}.json"
+    target = Path(profile) / "NativeMessagingHosts" / manifest.name
+    if target.is_symlink() and target.resolve() == manifest:
+        target.unlink()
+    if not record.exists():
+        return
+    links = json.loads(record.read_text())
+    kept = [name for name in links if Path(name).is_symlink()]
+    if kept:
+        record.write_text(json.dumps(sorted(kept), indent=2) + "\n")
+        record.chmod(0o600)
+    else:
+        record.unlink()
+        manifest.unlink(missing_ok=True)
+
+
 def remove():
     folder = ROOT / ".state/native-host"
     record = folder / "links.json"

@@ -62,6 +62,9 @@ Open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked**,
 
 On Arch-packaged Helium, `./vsr install-helium` offers an explicit flags-file setup with an undo record inside `.state/`. It preserves existing extension paths and feature lists, adds the verified NVIDIA/Wayland flags, and leaves restarting to you. `./vsr remove-helium` restores the saved flags if they have not been edited since installation.
 
+For Arch-packaged Vivaldi, `./vsr install-vivaldi` registers the helper in your existing `~/.config/vivaldi` profile and adds the GPU features to `~/.config/vivaldi-stable.conf`; it creates no new profile. Load `extension/` through `chrome://extensions` (Vivaldi ignores `--load-extension`), fully quit, and reopen from the normal launcher so the flags load. `./vsr remove-vivaldi` undoes it.
+
+
 On browsers that support it, `--load-extension=/absolute/path/to/extension` is another option. Preserve any existing extension paths in that flag. The [browser setup guide](docs/browser-setup.md) explains GPU flags, the Helium launcher, updates and removal. This project installs no system service. Helper registration uses a removable link in the browser profile; its executable, manifest, dependencies and recovery records stay in this project. Normal browser flags change only through the explicit `install-helium` command.
 
 ## How it works

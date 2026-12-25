@@ -196,7 +196,8 @@ function render(s) {
                   ? `Enhanced frames are visible.${s.firstFrameMs != null ? ` First frame after ${(s.firstFrameMs / 1000).toFixed(2)} s.` : ""}`
                   : "Connected, but no fresh enhanced frame is visible yet."
               : s.video
-                ? "Enable enhancement for this video. Processing stops when you turn it off."
+                ? s.status ||
+                  "Enable enhancement for this video. Processing stops when you turn it off."
                 : "Open these controls from the video tab."),
     !!connectionError || !!s.error,
   );

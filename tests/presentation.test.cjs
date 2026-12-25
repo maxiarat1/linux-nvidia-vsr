@@ -71,8 +71,51 @@ test("media clock filters time-read jitter without frame-to-frame jumps", () => 
   assert.equal(clock.mediaTime(9500), 21);
 });
 
+vm.runInThisContext(fs.readFileSync("extension/audio-sync.js", "utf8"));
+test("a browser that owns the media audio graph cannot block enhancement", async () => {
+  const canvas = {
+    width: 0,
+    height: 0,
+    getContext: () => ({ drawImage() {}, getImageData() {} }),
+  };
+  class RejectingAudioContext {
+    constructor() {
+      this.baseLatency = 0.01;
+      this.outputLatency = 0.04;
+    }
+    createMediaElementSource() {
+      throw new Error("HTMLMediaElement already connected");
+    }
+    createDelay() {
+      return {};
+    }
+    createGain() {
+      return { gain: {} };
+    }
+    resume() {
+      return Promise.resolve();
+    }
+    close() {
+      return Promise.resolve();
+    }
+  }
+  const previousDocument = globalThis.document,
+    previousAudioContext = globalThis.AudioContext;
+  globalThis.document = { createElement: () => canvas };
+  globalThis.AudioContext = RejectingAudioContext;
+  try {
+    const sync = new VsrAudioSync();
+    assert.equal(await sync.attach({}), false);
+    assert.match(sync.stats().error, /already connected/);
+    assert.equal(sync.stats().state, "unattached");
+    assert.ok(sync.outputLatency() >= 0.05);
+    assert.ok(sync.stats().filtered_output_path_ms >= 50);
+  } finally {
+    globalThis.document = previousDocument;
+    globalThis.AudioContext = previousAudioContext;
+  }
+});
 test("audio-device estimate changes cannot jump video deadlines by a block", () => {
-  vm.runInThisContext(fs.readFileSync("extension/audio-sync.js", "utf8"));
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, "performance");
   let now = 0;
   Object.defineProperty(globalThis, "performance", {
@@ -101,4 +144,105 @@ test("audio-device estimate changes cannot jump video deadlines by a block", () 
   } finally {
     Object.defineProperty(globalThis, "performance", descriptor);
   }
+});
+
+test("buffer calibration never retunes the audio while the video is playing", () => {
+  const sync = new VsrAudioSync();
+  const targets = [];
+  const switches = [];
+  const gain = (path) => ({
+    cancelAndHoldAtTime() {},
+    linearRampToValueAtTime: (value) => switches.push([path, value]),
+  });
+  sync.graph = {
+    context: { baseLatency: 0.01, outputLatency: 0.008, currentTime: 1 },
+    delay: { delayTime: { setValueAtTime: (target) => targets.push(target) } },
+    dry: { gain: gain("dry") },
+    buffered: { gain: gain("buffered") },
+  };
+  for (const age of [
+    ...Array(16).fill(33),
+    ...Array(60).fill(90),
+    ...Array(60).fill(22),
+  ])
+    sync.update(age);
+  assert.equal(targets.length, 1);
+  assert.ok(Math.abs(targets[0] - 0.055) < 0.001);
+  sync.graph.context.currentTime += 0.02;
+  assert.equal(sync.bufferReady(), true);
+  sync.bypass();
+  assert.equal(sync.bufferReady(), false);
+  assert.equal(sync.stats().delay_ms, 0);
+  assert.equal(targets.length, 1);
+  assert.deepEqual(switches, [
+    ["dry", 0],
+    ["buffered", 1],
+    ["dry", 1],
+    ["buffered", 0],
+  ]);
+});
+
+test("native audio keeps a bounded picture reserve when it cannot be delayed", () => {
+  const sync = new VsrAudioSync();
+  sync.latencyContext = { baseLatency: 0.01, outputLatency: 0.008 };
+  for (let i = 0; i < 80; i++) sync.update(i < 16 ? 33 : 90);
+  assert.ok(
+    Math.abs(sync.presentationTime({ currentTime: 1, playbackRate: 1 }) - 0.932) <
+      0.001,
+  );
+  assert.equal(sync.stats().delay_ms, 0);
+});
+
+test("a late decoded picture cannot make the visible worker canvas jump backwards", () => {
+  let now = 120;
+  const painted = [],
+    closed = [];
+  const Renderer = vm.runInNewContext(
+    fs.readFileSync("extension/renderer.js", "utf8") + "\nVsrWorkerRenderer",
+    {
+      performance: { now: () => now, timeOrigin: 0 },
+      setTimeout() {},
+      clearTimeout() {},
+    },
+  );
+  const renderer = new Renderer(
+    {
+      width: 1280,
+      height: 720,
+      getContext: () => ({
+        drawImage: (image) => painted.push(image.time),
+        clearRect() {},
+      }),
+    },
+    () => {},
+  );
+  const clock = {
+    epoch: 0,
+    phaseWall: 0,
+    rate: 1,
+    visible: true,
+    latencyMs: 0,
+    audioPathMs: 0,
+  };
+  const queue = (mediaTime) =>
+    renderer.pictures.push({
+      mediaTime,
+      epoch: renderer.epoch,
+      captureStart: now - 40,
+      readyWall: now,
+      stats: { width: 1280, height: 720 },
+      timings: {},
+      image: { time: mediaTime, close: () => closed.push(mediaTime) },
+    });
+  renderer.updateClock(clock);
+  queue(0.1);
+  renderer.present(now);
+  now += 20;
+  queue(0.083);
+  renderer.present(now);
+  renderer.updateClock({ ...clock, epoch: 1 });
+  queue(0.05);
+  renderer.present(now);
+  assert.deepEqual(painted, [0.1, 0.05]);
+  assert.deepEqual(closed, [0.1, 0.083, 0.05]);
 });

@@ -89,7 +89,10 @@ async def wait(page, fn, timeout=45):
             if error:
                 raise RuntimeError(error)
         await asyncio.sleep(0.1)
-    raise TimeoutError(fn)
+    state = await page.evaluate(
+        "() => {const p=document.querySelector('#local-nvidia-vsr'),v=document.querySelector('video'),o=document.querySelector('[data-nvidia-vsr-overlay]');return {panel:p?{dataset:{...p.dataset},status:p.shadowRoot.querySelector('#status').textContent}:null,video:v?{paused:v.paused,time:v.currentTime,readyState:v.readyState}:null,overlay:o?{display:o.style.display,connected:o.isConnected}:null};}"
+    )
+    raise TimeoutError(f"{fn}: {state}")
 
 
 async def sample(page, seconds):
@@ -119,6 +122,9 @@ async def main():
     parser.add_argument("--youtube", action="store_true")
     parser.add_argument("--source-height", type=int, default=720)
     parser.add_argument("--scale", type=float, default=2)
+    parser.add_argument(
+        "--quality", choices=["LOW", "MEDIUM", "HIGH", "ULTRA"], default="HIGH"
+    )
     parser.add_argument(
         "--target-height", type=int, choices=[720, 1080, 1440, 2160, 4320]
     )
@@ -307,10 +313,11 @@ async def main():
                     )
                     await wait(page, "() => !document.querySelector('video').seeking")
                 await page.evaluate(
-                    "config => {const p=document.querySelector('#local-nvidia-vsr');p.dataset.outputFormat=config.format;p.dataset.inputFormat=config.input;p.shadowRoot.querySelector('#scale').value=config.target?'auto':String(config.scale);if(config.target)p.shadowRoot.querySelector('#target').value=String(config.target);p.shadowRoot.querySelector('#toggle').click();}",
+                    "config => {const p=document.querySelector('#local-nvidia-vsr');p.dataset.outputFormat=config.format;p.dataset.inputFormat=config.input;p.shadowRoot.querySelector('#quality').value=config.quality;p.shadowRoot.querySelector('#scale').value=config.target?'auto':String(config.scale);if(config.target)p.shadowRoot.querySelector('#target').value=String(config.target);p.shadowRoot.querySelector('#toggle').click();}",
                     {
                         "format": args.transport,
                         "input": args.input_format,
+                        "quality": args.quality,
                         "scale": args.scale,
                         "target": args.target_height,
                     },
@@ -432,10 +439,13 @@ async def main():
                         for p in players.values()
                     ), players
                 if args.verify_controls:
-                    await page.evaluate("() => document.querySelector('video').pause()")
+                    await page.evaluate(
+                        "() => {const v=document.querySelector('video');v.autoplay=false;v.loop=false;v.removeAttribute('autoplay');v.pause();}"
+                    )
                     await wait(
                         page,
                         "() => document.querySelector('[data-nvidia-vsr-overlay]').style.display==='none'",
+                        timeout=5,
                     )
                     report["pause_restores_source"] = True
                     count = await page.evaluate(

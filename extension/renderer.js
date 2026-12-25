@@ -11,10 +11,12 @@ class VsrWorkerRenderer {
     this.epoch = 0;
     this.clock = null;
     this.decoder = null;
+    this.configuring = null;
     this.key = "";
     this.lastPaint = 0;
+    this.lastMediaTime = -Infinity;
     this.lastRaf = performance.now();
-    this.handle = requestAnimationFrame((time) => this.present(time));
+    this.handle = setTimeout(() => this.present(performance.now()), 2);
   }
   reset(epoch) {
     this.epoch = epoch;
@@ -23,17 +25,61 @@ class VsrWorkerRenderer {
     this.pictures.length = 0;
     this.context.clearRect(0, 0, this.canvas.width, this.canvas.height);
     this.lastPaint = 0;
+    this.lastMediaTime = -Infinity;
   }
   updateClock(clock) {
     if (clock.epoch !== this.epoch) this.reset(clock.epoch);
     this.clock = clock;
-    // Chromium can suspend an iframe's pending worker animation callback
-    // while the overlay is hidden (pause/comparison/fullscreen transition).
-    // Re-arm it after visibility returns instead of waiting on a lost tick.
+    // The presentation loop uses a timer rather than worker rAF: missed
+    // animation-frame ticks delayed eligible frames and caused catch-up bursts.
     if (clock.visible && performance.now() - this.lastRaf > 100) {
-      cancelAnimationFrame(this.handle);
-      this.handle = requestAnimationFrame((t) => this.present(t));
+      clearTimeout(this.handle);
+      this.handle = setTimeout(() => this.present(performance.now()), 1);
     }
+  }
+  async configureDecoder(stats, key) {
+    this.decoder?.close();
+    this.decodes.clear();
+    this.decoder = null;
+    this.key = "";
+    const config = {
+      codec: stats.codec,
+      codedWidth: stats.width,
+      codedHeight: stats.height,
+      hardwareAcceleration: "prefer-hardware",
+      optimizeForLatency: true,
+    };
+    // Do not silently fall back to software AV1 decoding: decoding 4K/5K
+    // enhancement frames with dav1d saturates the CPU and drops frames.
+    let supported = false;
+    try {
+      supported = Boolean((await VideoDecoder.isConfigSupported(config)).supported);
+    } catch {}
+    if (!supported)
+      throw new Error(
+        "Hardware AV1 decoding is unavailable. Set LIBVA_DRIVER_NAME=nvidia and restart the browser; software decoding is disabled.",
+      );
+    const decoder = new VideoDecoder({
+      output: (frame) => {
+        const done = this.decodes.get(frame.timestamp);
+        this.decodes.delete(frame.timestamp);
+        if (done) done(frame);
+        else frame.close();
+      },
+      error: (error) =>
+        this.send({
+          type: "error",
+          message: `Hardware video decoding failed: ${error.message}`,
+        }),
+    });
+    try {
+      decoder.configure(config);
+    } catch (error) {
+      decoder.close();
+      throw new Error(`Hardware AV1 decoder configuration failed: ${error.message}`);
+    }
+    this.decoder = decoder;
+    this.key = key;
   }
   async decode(bytes, stats, meta, socketMs, receivedWall) {
     const finish = (image) => {
@@ -96,31 +142,20 @@ class VsrWorkerRenderer {
       return;
     }
     const key = `${stats.codec}/${stats.width}/${stats.height}`;
-    if (key !== this.key) {
-      this.decoder?.close();
-      this.decodes.clear();
-      this.decoder = new VideoDecoder({
-        output: (frame) => {
-          const done = this.decodes.get(frame.timestamp);
-          this.decodes.delete(frame.timestamp);
-          if (done) done(frame);
-          else frame.close();
-        },
-        error: (error) =>
-          this.send({
-            type: "error",
-            message: `Hardware video decoding failed: ${error.message}`,
-          }),
-      });
-      this.decoder.configure({
-        codec: stats.codec,
-        codedWidth: stats.width,
-        codedHeight: stats.height,
-        hardwareAcceleration: "prefer-hardware",
-        optimizeForLatency: true,
-      });
-      this.key = key;
+    while (key !== this.key || this.configuring) {
+      const configuring =
+        this.configuring ||
+        (this.configuring = this.configureDecoder(stats, key));
+      try {
+        await configuring;
+      } catch (error) {
+        this.key = "";
+        throw error;
+      } finally {
+        if (this.configuring === configuring) this.configuring = null;
+      }
     }
+    if (!this.decoder) throw new Error("Video decoder is not configured.");
     const timestamp = ++this.sequence;
     this.decodes.set(timestamp, finish);
     this.decoder.decode(
@@ -129,13 +164,15 @@ class VsrWorkerRenderer {
   }
   present(time) {
     this.lastRaf = performance.now();
-    this.handle = requestAnimationFrame((t) => this.present(t));
-    const now = performance.timeOrigin + performance.now(),
-      c = this.clock;
+    const c = this.clock;
+    this.handle = setTimeout(
+      () => this.present(performance.now()),
+      c?.visible && this.pictures.length ? 1 : 4,
+    );
+    const now = performance.timeOrigin + performance.now();
     if (!c?.visible) return;
     const audible =
-      ((performance.timeOrigin + time - c.phaseWall) * c.rate) / 1000 -
-      (c.latencyMs * c.rate) / 1000;
+      ((now - c.phaseWall) * c.rate) / 1000 - (c.latencyMs * c.rate) / 1000;
     let selected;
     while (this.pictures.length && this.pictures[0].mediaTime <= audible) {
       selected?.image.close();
@@ -149,7 +186,11 @@ class VsrWorkerRenderer {
       return;
     }
     const p = selected;
-    if (p.epoch !== this.epoch || now - p.captureStart > 500) {
+    if (
+      p.epoch !== this.epoch ||
+      p.mediaTime <= this.lastMediaTime ||
+      now - p.captureStart > 500
+    ) {
       p.image.close();
       return;
     }
@@ -164,13 +205,15 @@ class VsrWorkerRenderer {
     this.context.drawImage(p.image, 0, 0);
     p.image.close();
     this.lastPaint = now;
+    this.lastMediaTime = p.mediaTime;
     Object.assign(p.timings, {
       canvas_submit_ms: performance.now() - begin,
       raf_lateness_ms: begin - time,
       presentation_wait_ms: now - p.readyWall,
       presentation_age_ms: now - p.captureStart,
-      estimated_av_error_ms: ((audible - p.mediaTime) * 1000) / c.rate,
-      audio_path_ms: c.latencyMs,
+      estimated_av_error_ms:
+        ((audible - p.mediaTime) * 1000) / c.rate + c.latencyMs - c.audioPathMs,
+      audio_path_ms: c.audioPathMs,
       reported_audio_path_ms: c.reportedLatencyMs,
     });
     this.send({
@@ -183,7 +226,7 @@ class VsrWorkerRenderer {
     });
   }
   close() {
-    cancelAnimationFrame(this.handle);
+    clearTimeout(this.handle);
     this.reset(this.epoch);
     this.decoder?.close();
     this.decodes.clear();

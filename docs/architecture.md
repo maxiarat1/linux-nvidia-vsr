@@ -4,7 +4,7 @@ The backend uses `nvvfx.VideoSuperRes` from the NVIDIA VFX Python wheel. Quality
 
 ## Components and data path
 
-1. A content script picks the largest visible top-level video. `VideoFrame.copyTo` stages decoded NV12 pixels into a bounded host buffer. Non-NV12 sources explicitly use the diagnostic JPEG capture fallback.
+1. A content script selects one active video: a clicked player tile wins, otherwise the largest playing visible video is used. Player-controlled DOM replacements reconnect to the preferred container instead of disabling enhancement. `VideoFrame.copyTo` stages decoded NV12 pixels into a bounded host buffer. Non-NV12 sources explicitly use the diagnostic JPEG capture fallback.
 2. An extension-owned iframe claims a 15-second, single-use grant bound to its tab. Only that bridge receives the local token. Transferable data crosses a MessageChannel; video payloads do not use chrome.runtime messaging.
 3. The bridge's worker sends frames over an authenticated loopback WebSocket. The backend serializes GPU access with one thread and lock, rejecting busy work instead of growing an unbounded GPU queue.
 4. CuPy converts NV12 to contiguous float RGB on CUDA. VideoSuperRes loads the requested dimensions/quality; its DLPack result is copied before the next SDK invocation reuses memory.
@@ -39,9 +39,9 @@ The dashboard distinguishes enabled intent from current presentation. `LIVE` req
 
 `expectedDisplayTime` includes the native player's A/V compensation. Using it as the audio-input clock counted that compensation again and failed the flash/beep check. `presentation-clock.js` reconstructs the media-input timeline from `video.currentTime` sampled during frame callbacks. Median filtering removes timing-read noise; limited drift correction avoids moving frame deadlines abruptly.
 
-Audio-device base/output latency is filtered separately. A reported zero output latency during startup means the estimate is unavailable; initializing the filter with that zero created a slowly corrected bias and unnecessary audio delay. The first valid estimate initializes immediately. Pictures wait for their matching audible timestamp; a smoothed DelayNode adds latency only if processing needs more time than the existing device path provides. No fixed 50 ms delay is imposed.
+Audio-device base/output latency is filtered separately. A reported zero output latency during startup means the estimate is unavailable; the first valid estimate initializes the filter. After warm-up, VSR sets a playback buffer once using decode timing plus 40 ms of headroom for short stalls. If the audio needs extra delay, the graph briefly crossfades to a fixed delayed path. Modulating the delay during playback changes pitch. When the site or browser owns the audio graph, its audio stays untouched and VSR adds at most 50 ms of extra picture latency, trading some lip sync for steadier motion.
 
-The queue is bounded to 32 decoded pictures / 1 GiB, independently of the four processing slots. Seek epochs and source timestamps discard old results. Pause, waiting, seeking, visibility and rate changes flush presentation state. Refreshing a page is required to fully remove its MediaElementAudioSourceNode; off mode only removes the extra DelayNode delay and overlay.
+The queue is bounded to 32 decoded pictures / 1 GiB, independently of the four processing slots. Seek epochs and source timestamps discard old results, including frames that finish after a newer frame has already been drawn. Pause, waiting, seeking, visibility and rate changes flush the picture queue without changing the audio delay. Refreshing a page is required to fully remove its MediaElementAudioSourceNode; off mode switches back to the undelayed path and removes the overlay.
 
 ### Cold CUDA initialization
 
